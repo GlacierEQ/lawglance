@@ -6,15 +6,120 @@ import uuid
 from pathlib import Path
 
 import streamlit as st
+import time
+import base64
+import uuid
 from dotenv import load_dotenv
-from langchain_chroma import Chroma
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
-from lawglance_main import Lawglance, NO_SUPPORT_ANSWER
+from backend.retrieval import agent_invoke
+from backend.config import cache as backend_cache
+from langchain_core.messages import HumanMessage
+
+# Set page configuration
+st.set_page_config(page_title="LawGlance", page_icon="logo/logo.png", layout="wide")
+
+# Load environment variables
+load_dotenv()
 
 
-LOGGER = logging.getLogger("lawglance")
-APP_ROOT = Path(__file__).resolve().parent
+# Custom CSS for UI
+def add_custom_css():
+    custom_css = """
+    <style>
+        body { font-family: 'Arial', sans-serif; }
+        .st-chat-input {
+            border-radius: 15px; padding: 10px;
+            border: 1px solid #ddd; margin-bottom: 10px;
+            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        }
+        .stButton > button {
+            background-color: #0066cc; color: white;
+            font-size: 16px; border-radius: 20px;
+            padding: 10px 20px; margin-top: 5px;
+            transition: background-color 0.3s ease;
+        }
+        .stButton > button:hover { background-color: #0052a3; }
+        .st-chat-message-assistant {
+            background-color: #f7f7f7; border-radius: 15px;
+            padding: 15px; margin-bottom: 15px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+        }
+        .st-chat-message-user {
+            background-color: #d9f0ff; border-radius: 15px;
+            padding: 15px; margin-bottom: 15px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+        }
+        .chat-input-container {
+            position: fixed; bottom: 0; width: 100%;
+            background-color: #f0f0f0; padding: 20px;
+            box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.1);
+            display: flex; gap: 10px;
+        }
+        .chat-input { flex-grow: 1; }
+        .st-title {
+            font-family: 'Arial', sans-serif; font-weight: bold;
+            color: #333; display: flex; align-items: center;
+            gap: 15px; margin-top: 20px; margin-bottom: 20px;
+        }
+        .logo { width: 40px; height: 30px; }
+        .st-sidebar {
+            background-color: #f9f9f9; padding: 20px;
+        }
+        .st-sidebar header {
+            font-size: 20px; font-weight: bold; margin-bottom: 10px;
+        }
+        .st-sidebar p {
+            font-size: 14px; color: #666;
+        }
+    </style>
+    """
+    st.markdown(custom_css, unsafe_allow_html=True)
+
+
+add_custom_css()
+
+
+def render_citations(citations):
+    for citation in citations:
+        with st.expander(f"[{citation.number}] {citation.label}"):
+            st.text(citation.snippet)
+            if citation.source:
+                st.markdown(f"[Source]({citation.source})")
+    if citations:
+        st.caption(
+            "Bracketed citations are verified against retrieved passages; "
+            "article numbers mentioned in the answer text are not."
+        )
+
+
+# Title with Logo
+logo_path = "logo/logo.png"
+if os.path.exists(logo_path):
+    with open(logo_path, "rb") as image_file:
+        encoded_image = base64.b64encode(image_file.read()).decode()
+    st.markdown(
+        f"""
+    <div class="st-title">
+        <img src="data:image/png;base64,{encoded_image}" alt="LawGlance Logo" class="logo">
+        <span>LawGlance - An AI Legal Assistant </span>
+    </div>
+    """,
+        unsafe_allow_html=True,
+    )
+else:
+    st.markdown(
+        """
+    <div class="st-title">
+        <span>LawGlance - Your Legal Assistant 📖</span>
+    </div>
+    """,
+        unsafe_allow_html=True,
+    )
+
+# Sidebar Info
+st.sidebar.header("About LawGlance")
+st.sidebar.markdown("""
+**LawGlance** is a free, open-source AI legal assistant that helps answer legal questions.
 
 
 def render_sources_and_grounding(message: dict) -> None:
@@ -70,59 +175,58 @@ with st.sidebar:
         """
     )
 
-load_dotenv()
-openai_api_key = os.getenv("OPENAI_API_KEY")
-if not openai_api_key:
-    st.error("OPENAI_API_KEY is not configured. The application cannot run.")
-    st.stop()
+# Persistent session ID
+if "thread_id" not in st.session_state:
+    st.session_state.thread_id = str(uuid.uuid4())
 
-configured_chroma = os.getenv("LAWGLANCE_CHROMA_DIR")
-chroma_path = Path(configured_chroma).expanduser() if configured_chroma else APP_ROOT / "chroma_db_legal_bot_part1"
-chroma_path = chroma_path.resolve()
-if not chroma_path.is_dir():
-    st.error(
-        "The reviewed Chroma index directory does not exist. Set LAWGLANCE_CHROMA_DIR "
-        "to an existing absolute directory or place the reviewed index beside the app."
-    )
-    st.stop()
+thread_id = st.session_state.thread_id
 
-llm, embeddings, vector_store = load_shared_resources(openai_api_key, str(chroma_path))
-if "lawglance" not in st.session_state:
-    st.session_state.lawglance = Lawglance(llm, embeddings, vector_store, max_sessions=1)
-if "session_id" not in st.session_state:
-    st.session_state.session_id = str(uuid.uuid4())
+# Get chat history from backend and display
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-law: Lawglance = st.session_state.lawglance
+    history = backend_cache.get_chat_history(thread_id).messages
+    for msg in history:
+        role = "user" if isinstance(msg, HumanMessage) else "assistant"
+        st.session_state.messages.append({"role": role, "content": msg.content})
 
+# Display history
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
-        if message["role"] == "assistant":
-            render_sources_and_grounding(message)
+        render_citations(message.get("citations", []))
 
-prompt = st.chat_input("Ask a legal research question")
-if prompt:
+# Prompt input
+st.markdown("<div class='chat-input-container'>", unsafe_allow_html=True)
+prompt = st.chat_input("Have a legal question? Let’s work through it.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+if prompt and prompt.strip():
     with st.chat_message("user"):
         st.markdown(prompt)
+    st.session_state.messages.append({"role": "user", "content": prompt})
 
-    try:
-        result = law.conversational(prompt, session_id=st.session_state.session_id)
-    except Exception:
-        LOGGER.exception("LawGlance request failed")
-        st.error("The research request failed. No answer or chat-history entry was saved.")
-        st.stop()
+    # Invoke the agentic backend
+    result, citations, thread_id = agent_invoke(prompt, session_id=thread_id)
 
-    user_message = {"role": "user", "content": prompt}
-    assistant_message = {
-        "role": "assistant",
-        "content": result.get("answer") or NO_SUPPORT_ANSWER,
-        "sources": list(result.get("sources") or []),
-        "grounding": dict(result.get("grounding") or {}),
-    }
-    st.session_state.messages.extend([user_message, assistant_message])
+    # Rebuild session messages from updated Redis chat
+    updated_history = backend_cache.get_chat_history(thread_id).messages
+    st.session_state.messages = []
+    for msg in updated_history:
+        role = "user" if isinstance(msg, HumanMessage) else "assistant"
+        st.session_state.messages.append({"role": role, "content": msg.content})
+    if st.session_state.messages and st.session_state.messages[-1]["content"] == result:
+        st.session_state.messages[-1]["citations"] = citations
+
+    # Animate AI response
+    final_response = f"AI Legal Assistant: {result}"
+
+    def response_generator(response):
+        for word in response.split():
+            yield word + " "
+            time.sleep(0.05)
 
     with st.chat_message("assistant"):
-        st.markdown(assistant_message["content"])
-        render_sources_and_grounding(assistant_message)
+        animated = "".join(list(response_generator(final_response)))
+        st.markdown(animated)
+        render_citations(citations)
